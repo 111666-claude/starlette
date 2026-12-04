@@ -100,6 +100,77 @@ When `starlette.websockets.WebSocketDisconnect` is raised, the iterator will exi
 
 * `await websocket.close(code=1000, reason=None)`
 
+`close()` sends the ASGI `websocket.close` message and keeps the historical
+state-machine semantics: calling it after the close has already been sent
+raises `WebSocketDisconnected`.
+
+#### Connection lifecycle
+
+A `WebSocket` exposes a four-phase lifecycle through
+`websocket.lifecycle_state`, which is one of
+`WebSocketPhase.HANDSHAKE`, `WebSocketPhase.OPEN`,
+`WebSocketPhase.CLOSING` or `WebSocketPhase.CLOSED` (with the string values
+`"handshake"`, `"open"`, `"closing"` and `"closed"`). The ASGI server owns the
+actual handshake, frame fragmentation/reassembly and ping/pong exchange; this
+state machine makes the application-facing delivery and shutdown deterministic
+when those events overlap. Concurrent calls to `receive()` are serialized, so
+each message and the terminal `websocket.disconnect` are delivered to exactly
+one consumer, and cancelling a waiting receive releases the read lock.
+
+The first close reason observed for a session is preserved and exposed via
+`websocket.close_code` and `websocket.close_reason`; a later competing close
+with a different code or reason does not overwrite it. A transport error while
+sending is still reported to the caller as `WebSocketDisconnect` with code
+`1006`, and is recorded as the abnormal closure when no close reason was
+received first.
+
+For a confirmable, idempotent shutdown use `await websocket.aclose(code=1000,
+reason=None)`. Unlike `close()`, repeated calls do not raise and do not send
+another close message. `aclose()` returns a `LifecycleReport` whose `outcome` is
+one of `LifecycleOutcome.SUCCEEDED`, `FAILED` or `CANCELLED`, whose `close` is
+the preserved first `CloseReason`, and whose `releases` lists the result of
+every resource cleanup. `report.confirmed` is `True` only when the phase
+reached `closed` and every registered resource was released.
+
+Background resources owned by the session (reader tasks, streams, listeners,
+permits or caches) can be registered with `websocket.resources.register(name,
+release)`. The callback may be synchronous or asynchronous, and `aclose()`
+runs all registered callbacks in reverse registration order exactly once; a
+failure in one cleanup is captured in its `ResourceReleaseResult` and does not
+prevent the remaining resources from being released. `await
+websocket.wait_closed()` waits until the lifecycle reaches the `closed` phase.
+
+```python
+from starlette.websockets import WebSocket, WebSocketPhase
+
+
+async def app(scope, receive, send):
+    websocket = WebSocket(scope, receive, send)
+    await websocket.accept()
+
+    listeners = []
+
+    def remove_listener() -> None:
+        listeners.clear()
+
+    # Cleanups run in reverse registration order when aclose() is called.
+    websocket.resources.register("listeners", remove_listener)
+
+    report = await websocket.aclose(code=1000, reason="done")
+    assert report.phase is WebSocketPhase.CLOSED
+    assert report.confirmed
+    assert report.outcome is not None
+```
+
+`WebSocket` also supports the async context manager protocol, which calls
+`aclose()` on exit while always propagating the body exception:
+
+```python
+async with WebSocket(scope, receive, send) as websocket:
+    await websocket.accept()
+    await websocket.send_text("Hello, world!")
+```
+
 ### Sending and receiving messages
 
 If you need to send or receive raw ASGI messages then you should use

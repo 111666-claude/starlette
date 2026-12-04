@@ -4,6 +4,7 @@ import contextlib
 import inspect
 import json
 import math
+import threading
 import warnings
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future, wait as wait_futures
@@ -20,6 +21,7 @@ from anyio.streams.stapled import StapledObjectStream
 from starlette._utils import is_async_callable
 from starlette.exceptions import StarletteDeprecationWarning
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.websocket_lifecycle import CloseReason, WebSocketPhase
 from starlette.websockets import WebSocketDisconnect
 
 if TYPE_CHECKING:
@@ -104,6 +106,35 @@ class WebSocketTestSession:
         self.accepted_subprotocol = None
         self.portal_factory = portal_factory
         self.extra_headers = None
+        # Four-phase lifecycle of the in-process session and the first close
+        # reason delivered to the application. The lock makes the idempotent
+        # close guard safe if shutdown is triggered from more than one path.
+        self._phase = WebSocketPhase.HANDSHAKE
+        self._first_close: CloseReason | None = None
+        self._close_lock = threading.Lock()
+
+    @property
+    def lifecycle_state(self) -> WebSocketPhase:
+        """The session phase: ``handshake``, ``open``, ``closing`` or ``closed``."""
+        return self._phase
+
+    @property
+    def close_code(self) -> int | None:
+        """The code of the first client-initiated close, if any."""
+        return self._first_close.code if self._first_close is not None else None
+
+    @property
+    def close_reason(self) -> str | None:
+        """The reason text of the first client-initiated close, if any."""
+        return self._first_close.reason if self._first_close is not None else None
+
+    @property
+    def released(self) -> bool:
+        """
+        Whether the session exit completed and its portal/task/streams were
+        released. This is the caller-confirmable release result.
+        """
+        return self._phase is WebSocketPhase.CLOSED
 
     def __enter__(self) -> Self:
         with contextlib.ExitStack() as stack:
@@ -112,16 +143,28 @@ class WebSocketTestSession:
             stack.callback(fut.result)
             stack.callback(portal.call, cs.cancel)
             self.send({"type": "websocket.connect"})
-            message = self.receive()
-            self._raise_on_close(message)
+            try:
+                message = self.receive()
+                self._raise_on_close(message)
+            except BaseException:
+                # Handshake failed (close or denial response): the ExitStack
+                # below still cancels the run task and releases the portal.
+                self._phase = WebSocketPhase.CLOSED
+                raise
             self.accepted_subprotocol = message.get("subprotocol", None)
             self.extra_headers = message.get("headers", None)
+            self._phase = WebSocketPhase.OPEN
             stack.callback(self.close, 1000)
             self.exit_stack = stack.pop_all()
             return self
 
     def __exit__(self, *args: Any) -> bool | None:
-        return self.exit_stack.__exit__(*args)
+        try:
+            return self.exit_stack.__exit__(*args)
+        finally:
+            # The ExitStack ran the teardown callbacks in reverse registration
+            # order (disconnect injection, cancel scope, task result, portal).
+            self._phase = WebSocketPhase.CLOSED
 
     async def _run(self, *, task_status: anyio.abc.TaskStatus[anyio.CancelScope]) -> None:
         """
@@ -169,8 +212,24 @@ class WebSocketTestSession:
         else:
             self.send({"type": "websocket.receive", "bytes": text.encode("utf-8")})
 
-    def close(self, code: int = 1000, reason: str | None = None) -> None:
-        self.send({"type": "websocket.disconnect", "code": code, "reason": reason})
+    def close(self, code: int = 1000, reason: str | None = None) -> CloseReason:
+        """
+        Simulate the client closing the WebSocket.
+
+        Only the first close request is delivered to the application: the
+        first call records the close code/reason and injects exactly one
+        ``websocket.disconnect`` message. Subsequent calls -- including the
+        session's own exit callback after user code already closed -- return
+        the recorded first reason without injecting another disconnect. This
+        prevents duplicate disconnects (and conflicting close codes) when
+        close, shutdown and background reads race.
+        """
+        with self._close_lock:
+            if self._first_close is None:
+                self._first_close = CloseReason(code=code, reason=reason or "", source="client")
+                self._phase = WebSocketPhase.CLOSING
+                self.send({"type": "websocket.disconnect", "code": code, "reason": reason})
+            return self._first_close
 
     def receive(self) -> Message:
         return self.portal.call(self._send_rx.receive)
