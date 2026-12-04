@@ -162,6 +162,13 @@ class MultiPartParser:
         self._file_parts_to_finish: list[MultipartPart] = []
         self._files_to_close_on_error: list[SpooledTemporaryFile[bytes]] = []
         self.max_part_size = max_part_size
+        # Multipart framing is only complete once the terminal
+        # ``--boundary--`` delimiter has been parsed, which is exactly when
+        # python-multipart invokes ``on_end``. A stream that ends before that
+        # marker is a truncated/interrupted upload and must never produce a
+        # partial FormData for the application.
+        self._completed = False
+        self._bytes_fed = 0
 
     def on_part_begin(self) -> None:
         self._current_part = MultipartPart()
@@ -230,7 +237,15 @@ class MultiPartParser:
             self._current_part.file = None
 
     def on_end(self) -> None:
-        pass
+        self._completed = True
+
+    def _close_files_on_error(self) -> None:
+        # Release every spooled temporary file created for this parse. This
+        # runs on all failure paths (limit exceeded, invalid framing, stream
+        # error, client disconnect or cancellation) so interrupted uploads do
+        # not leave temporary files or open descriptors behind.
+        for tempfile in self._files_to_close_on_error:
+            tempfile.close()
 
     async def parse(self) -> FormData:
         # Parse the Content-Type header to get the multipart boundary.
@@ -263,6 +278,7 @@ class MultiPartParser:
             parser = multipart.MultipartParser(boundary, callbacks)
             # Feed the parser with data from the request.
             async for chunk in self.stream:
+                self._bytes_fed += len(chunk)
                 parser.write(chunk)
                 # Write file data, it needs to use await with the UploadFile methods
                 # that call the corresponding file methods *in a threadpool*,
@@ -278,10 +294,17 @@ class MultiPartParser:
                 self._file_parts_to_write.clear()
                 self._file_parts_to_finish.clear()
             parser.finalize()
+            if not self._completed and self._bytes_fed:
+                # python-multipart's ``finalize()`` does not verify that the
+                # parser reached the terminal state. Reject a body that ended
+                # without the closing boundary so that truncated uploads (a
+                # client abort, a proxy cut, ...) never yield partial fields.
+                raise MultiPartException(
+                    "Invalid multipart data: incomplete message; the request body ended before the final boundary."
+                )
         except BaseException as exc:
             # Close all the files if parsing or reading the request stream fails.
-            for file in self._files_to_close_on_error:
-                file.close()
+            self._close_files_on_error()
             if isinstance(exc, FormParserError):
                 raise MultiPartException("Invalid multipart data.") from exc
             raise

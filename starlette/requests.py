@@ -223,6 +223,10 @@ class Request(HTTPConnection[StateT]):
         self._stream_consumed = False
         self._is_disconnected = False
         self._form = None
+        # Terminal error of the single form-parsing lifecycle. The request
+        # body stream is one-shot, so a failed parse must not be retried by
+        # re-reading a receive channel that has already been consumed or ended.
+        self._form_error: BaseException | None = None
 
     @property
     def method(self) -> str:
@@ -274,45 +278,67 @@ class Request(HTTPConnection[StateT]):
         max_fields: int | float = 1000,
         max_part_size: int = 1024 * 1024,
     ) -> FormData:
-        if self._form is None:  # pragma: no branch
-            assert parse_options_header is not None, (
-                "The `python-multipart` library must be installed to use form parsing."
+        if self._form is not None:  # pragma: no branch
+            return self._form
+        if self._form_error is not None:
+            # The form parsing lifecycle for this request has already ended
+            # with an error. Re-raise the terminal error instead of entering
+            # the stream again and reading a finished receive channel.
+            raise self._form_error
+        try:
+            form = await self._parse_form(
+                max_files=max_files,
+                max_fields=max_fields,
+                max_part_size=max_part_size,
             )
-            content_type_header = self.headers.get("Content-Type")
-            content_type: bytes
-            content_type, _ = parse_options_header(content_type_header)
-            if content_type == b"multipart/form-data":
-                try:
-                    async with aclosing(self.stream()) as stream:
-                        multipart_parser = MultiPartParser(
-                            self.headers,
-                            stream,
-                            max_files=max_files,
-                            max_fields=max_fields,
-                            max_part_size=max_part_size,
-                        )
-                        self._form = await multipart_parser.parse()
-                except MultiPartException as exc:
-                    if "app" in self.scope:
-                        raise HTTPException(status_code=400, detail=exc.message)
-                    raise exc
-            elif content_type == b"application/x-www-form-urlencoded":
-                try:
-                    async with aclosing(self.stream()) as stream:
-                        form_parser = FormParser(
-                            self.headers,
-                            stream,
-                            max_fields=max_fields,
-                            max_part_size=max_part_size,
-                        )
-                        self._form = await form_parser.parse()
-                except MultiPartException as exc:
-                    if "app" in self.scope:
-                        raise HTTPException(status_code=400, detail=exc.message)
-                    raise exc
-            else:
-                self._form = FormData()
-        return self._form
+        except BaseException as exc:
+            self._form_error = exc
+            raise
+        self._form = form
+        return form
+
+    async def _parse_form(
+        self,
+        *,
+        max_files: int | float = 1000,
+        max_fields: int | float = 1000,
+        max_part_size: int = 1024 * 1024,
+    ) -> FormData:
+        assert parse_options_header is not None, "The `python-multipart` library must be installed to use form parsing."
+        content_type_header = self.headers.get("Content-Type")
+        content_type: bytes
+        content_type, _ = parse_options_header(content_type_header)
+        if content_type == b"multipart/form-data":
+            try:
+                async with aclosing(self.stream()) as stream:
+                    multipart_parser = MultiPartParser(
+                        self.headers,
+                        stream,
+                        max_files=max_files,
+                        max_fields=max_fields,
+                        max_part_size=max_part_size,
+                    )
+                    return await multipart_parser.parse()
+            except MultiPartException as exc:
+                if "app" in self.scope:
+                    raise HTTPException(status_code=400, detail=exc.message)
+                raise exc
+        elif content_type == b"application/x-www-form-urlencoded":
+            try:
+                async with aclosing(self.stream()) as stream:
+                    form_parser = FormParser(
+                        self.headers,
+                        stream,
+                        max_fields=max_fields,
+                        max_part_size=max_part_size,
+                    )
+                    return await form_parser.parse()
+            except MultiPartException as exc:
+                if "app" in self.scope:
+                    raise HTTPException(status_code=400, detail=exc.message)
+                raise exc
+        else:
+            return FormData()
 
     def form(
         self,
