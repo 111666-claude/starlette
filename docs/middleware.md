@@ -237,7 +237,40 @@ The following arguments are supported:
 * `https_only` - Indicate that the `"Secure"` flag should be set (can be used with HTTPS only). Defaults to `False`. Set this to `True` in production to ensure the session cookie is only sent over HTTPS.
 * `domain` - Domain of the cookie used to share cookie between subdomains or cross-domains. The browser defaults the domain to the same host that set the cookie, excluding subdomains ([reference](https://developer.mozilla.org/en-US/docs/Web/HTTP/Cookies#domain_attribute)).
 * `partitioned` - Set the `Partitioned` flag when you write or clear the session cookie. Defaults to `False`. Set `https_only=True` when you enable it. For cross-site embeds, also set `same_site="none"`. This gives your embedded app a separate session for each top-level site ([reference](https://developer.mozilla.org/en-US/docs/Web/Privacy/Guides/Third-party_cookies/Partitioned_cookies)).
+* `fallback` - How to treat a cookie that cannot be decoded. `"compat"` (the default) keeps the historical behaviour: the request continues with an empty session and the stale cookie is cleared. `"reject"` records the failure on `request.scope["session_state"]` without inventing an empty session, so authentication middleware can answer with an explicit unauthenticated result.
+* `accept_legacy` - Whether unversioned cookies written by an earlier release are still read. Defaults to `True`. Set it to `False` only after every client has been rewritten.
 
+When a cookie cannot be decoded, the reason is recorded on
+`request.scope["session_state"]` as `SessionState.EXPIRED` or `SessionState.INVALID`
+and the value is removed from the client. This lets an authentication layer tell an
+expired session apart from a forged one instead of treating both as anonymous.
+
+### Migrating the session cookie format
+
+New deployments can write session cookies in a versioned envelope
+(`v2|...`) while still reading the historical format. The change is driven by the
+middleware instance, so no application code changes are required.
+
+```python
+sessions = SessionMiddleware(app, secret_key=..., ...)
+
+# Migration window: read both formats, keep writing the historical format so
+# that clients and workers that have not been upgraded continue to work.
+sessions.set_selection("dual")
+
+# Flip the default write path only after every worker reads v2. Old cookies are
+# still accepted and rewritten on the next response.
+sessions.set_selection("secure")
+
+# Finish the migration: from now on only v2 values are read and written.
+sessions.commit_secure()
+```
+
+`selection` reports the active policy. `commit_secure()` is the only switch that
+changes the default write path, and `rollback()` returns to the historical format
+without a process restart. A cookie is only rewritten after it has been read and
+verified in full; a cookie that cannot be converted safely is cleared instead of
+being partially accepted.
 
 ```python
 from starlette.applications import Starlette
@@ -272,7 +305,44 @@ middleware = [
 app = Starlette(routes=routes, middleware=middleware)
 ```
 
-There are no configuration options for this middleware class.
+`trusted_proxies` accepts the IPs or CIDR ranges of reverse proxies whose
+`X-Forwarded-Proto` header should be honoured:
+
+```python
+middleware = [
+    Middleware(HTTPSRedirectMiddleware, trusted_proxies=["10.0.0.0/8"])
+]
+```
+
+With no trusted proxies (the default) the ASGI `scheme` is authoritative, so a
+client that reaches the application directly cannot suppress the redirect by
+sending a forged header. A trusted proxy may report a more secure scheme than the
+direct connection (TLS terminated at the proxy), but never a less secure one.
+
+## ProxyHeadersMiddleware
+
+Applies a trusted proxy's `X-Forwarded-Proto` to the request scheme before routing.
+This keeps `HTTPSRedirectMiddleware`, `request.url` and login redirects in agreement
+behind a proxy.
+
+```python
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.proxy_headers import ProxyHeadersMiddleware
+
+routes = ...
+
+middleware = [
+    Middleware(ProxyHeadersMiddleware, trusted_proxies=["10.0.0.0/8"])
+]
+
+app = Starlette(routes=routes, middleware=middleware)
+```
+
+The original ASGI scheme is retained on `request.scope["server_scheme"]`, and
+`request.scope["scheme_source"]` records whether the scheme came from the server
+or from a trusted proxy. Do not set `trusted_proxies=["*"]` on an application that
+is reachable directly; it trusts any peer.
 
 ## TrustedHostMiddleware
 

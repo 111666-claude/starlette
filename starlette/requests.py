@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import enum
 import json
 import sys
 from collections.abc import AsyncGenerator, Iterator, Mapping
@@ -76,6 +77,77 @@ class ClientDisconnect(Exception):
 
 
 StateT = TypeVar("StateT", bound=Mapping[str, Any] | State, default=State)
+
+
+# Scope keys shared by session handling and the authentication transaction.
+# They are defined here because both `SessionMiddleware` and
+# `AuthenticationMiddleware` need them, and this module has no optional
+# dependencies.
+SESSION_SCOPE_KEY = "session"
+SESSION_STATE_KEY = "session_state"
+AUTH_STATE_SCOPE_KEY = "auth_state"
+AUTH_ERROR_SCOPE_KEY = "auth_error"
+
+
+class SessionState(enum.StrEnum):
+    """
+    How the session cookie supplied with the current request was resolved.
+
+    A missing cookie is ``EMPTY``, a successfully verified cookie is
+    ``LOADED`` and a cookie that failed verification is either ``EXPIRED`` or
+    ``INVALID``. The failure states are recorded so that the authentication
+    transaction can distinguish an expired session from a forged one instead
+    of silently treating both as an anonymous request.
+    """
+
+    EMPTY = "empty"
+    LOADED = "loaded"
+    EXPIRED = "expired"
+    INVALID = "invalid"
+
+
+class AuthState(enum.StrEnum):
+    """
+    The outcome of one authentication transaction for the current request.
+
+    ``UNAUTHENTICATED`` means the backend found no credentials and the request
+    continues as an anonymous user. ``AUTHENTICATED`` means a backend result
+    passed policy validation and became the current identity. The remaining
+    values are terminal failures: the transaction is rejected, the previous
+    authenticated session (if any) is revoked, and the middleware responds with
+    a distinct status instead of letting the request through with stale
+    credentials.
+    """
+
+    UNAUTHENTICATED = "unauthenticated"
+    AUTHENTICATED = "authenticated"
+    EXPIRED = "expired"
+    INVALID = "invalid"
+    REJECTED = "rejected"
+    ERROR = "error"
+
+
+class AuthenticationFailure(Exception):
+    """
+    A terminal failure of the authentication transaction.
+
+    ``state`` is the recorded ``AuthState`` and ``status_code`` is the HTTP
+    response status used when the failure ends the request instead of only
+    downgrading it to anonymous. The failure always clears a previously stored
+    identity.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        state: AuthState = AuthState.REJECTED,
+        status_code: int = 401,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.state = state
+        self.status_code = status_code
 
 
 class HTTPConnection(Mapping[str, Any], Generic[StateT]):
@@ -180,6 +252,22 @@ class HTTPConnection(Mapping[str, Any], Generic[StateT]):
     def auth(self) -> Any:
         assert "auth" in self.scope, "AuthenticationMiddleware must be installed to access request.auth"
         return self.scope["auth"]
+
+    @property
+    def auth_state(self) -> AuthState:
+        """
+        The outcome of the authentication transaction for this connection.
+
+        Returns ``AuthState.UNAUTHENTICATED`` when no authentication middleware
+        is installed, so endpoints can inspect the result without guarding for
+        its presence.
+        """
+        return cast(AuthState, self.scope.get(AUTH_STATE_SCOPE_KEY, AuthState.UNAUTHENTICATED))
+
+    @property
+    def auth_error(self) -> AuthenticationFailure | None:
+        """The terminal failure of the authentication transaction, if any."""
+        return cast("AuthenticationFailure | None", self.scope.get(AUTH_ERROR_SCOPE_KEY))
 
     @property
     def user(self) -> Any:
