@@ -362,6 +362,75 @@ app = Router(routes=[
 ])
 ```
 
+## Immutable route generations and atomic reloads
+
+Multi-tenant gateways sometimes need to replace the whole routing table while
+the application keeps serving traffic. A `Router` organizes its routes into
+immutable *generations*. Each generation is a fully validated, frozen snapshot:
+its routes cannot be added, removed or reordered in place, and every request
+pins the generation that was active when it entered the router. A reload can
+therefore never leave the active table half-updated, and a request that is
+already in flight keeps using the old table even when its endpoint triggers a
+reload itself.
+
+Call `await router.reload_routes(routes)` to swap the table atomically. The
+candidate routes are compiled and validated in full — paths, names, methods,
+convertors and endpoint conflicts — *before* anything is switched over. If
+validation fails, the previous generation stays in place and the router raises
+`RouteValidationError` (or its `RouteConflictError` subclass, which exposes the
+conflicting endpoints). The method returns a `ReloadResult` whose `status`
+distinguishes the three recoverable outcomes.
+
+```python
+from starlette.routing import ReloadStatus, RouteConflictError, Router
+
+router = Router([Route("/v1/items", items_v1, methods=["GET"], name="items")])
+
+result = await router.reload_routes(
+    [Route("/v2/items", items_v2, methods=["GET"], name="items")]
+)
+result.status        # <ReloadStatus.REPLACED: 'replaced'>
+result.generation    # monotonically increasing generation id
+router.generation    # the generation now serving new requests
+```
+
+Submitting the route set that is already active is idempotent and reports
+`ReloadStatus.UNCHANGED` instead of bumping the generation. A submission
+cancelled before its commit point changes nothing and reports
+`ReloadStatus.CANCELLED`; once a swap is committed it is durable, so an
+unconfirmed operation can never pollute confirmed state. A synchronous
+counterpart, `router.reload_routes_sync(routes)`, is available outside of an
+event loop.
+
+```python
+# Re-submitting the same table is a no-op.
+again = await router.reload_routes(
+    [Route("/v2/items", items_v2, methods=["GET"], name="items")]
+)
+again.status  # <ReloadStatus.UNCHANGED: 'unchanged'>
+
+# Ambiguous tables are rejected, with the conflicting endpoints reported.
+try:
+    await router.reload_routes(
+        [
+            Route("/items", first, methods=["GET"]),
+            Route("/items", second, methods=["GET"]),
+        ]
+    )
+except RouteConflictError as error:
+    error.conflicts  # tuple of RouteConflict(endpoint pairs, path, method)
+```
+
+Two routes on the same path but with different methods are valid, matching the
+historical behavior where the first matching route wins. Duplicated route names
+remain allowed for backwards compatibility; they are recorded as *soft*
+conflicts on `router.current_generation.soft_conflicts`, whereas shadowing
+endpoints on the same path and method are *hard* conflicts available on
+`hard_conflicts`. The legacy mutation style (`router.routes.append(...)`,
+`add_route`, ...) keeps working unchanged and stays permissive; the strict
+hard-conflict check applies only to the explicit `reload_routes` /
+`reload_routes_sync` API.
+
 ## Request body size limits
 
 Use a non-negative `max_body_size` to limit the total number of request body
